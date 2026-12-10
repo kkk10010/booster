@@ -28,7 +28,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -103,12 +103,22 @@ jobs:
       - name: 换成一键加速首页
         run: bash ui.sh upstream
 
-      - name: 生成签名密钥
+      - name: 生成签名密钥（首次生成后写入仓库，之后复用同一把）
         run: |
-          keytool -genkeypair -keystore booster.jks -alias booster \
-            -storepass booster123 -keypass booster123 \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Booster, O=Booster, C=HK"
+          mkdir -p signing
+          if [ -f signing/booster.jks ]; then
+            echo "复用仓库里的签名密钥"
+          else
+            keytool -genkeypair -keystore signing/booster.jks -alias booster \
+              -storepass booster123 -keypass booster123 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Booster, O=Booster, C=HK"
+            git config user.name "booster-bot"
+            git config user.email "booster-bot@users.noreply.github.com"
+            git add signing/booster.jks
+            git commit -m "add signing key"
+            git push || echo "push 失败，本次仍用临时密钥"
+          fi
 
       - name: 编译 APK
         run: |
@@ -121,7 +131,7 @@ jobs:
           fi
           ./gradlew assemblePlaystoreRelease --no-daemon \
             -PNDK_VERSION="$NDK_VERSION" $ABI_ARG \
-            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/booster.jks" \
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/signing/booster.jks" \
             -Pandroid.injected.signing.store.password=booster123 \
             -Pandroid.injected.signing.key.alias=booster \
             -Pandroid.injected.signing.key.password=booster123

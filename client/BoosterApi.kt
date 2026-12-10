@@ -21,6 +21,14 @@ data class BoosterPlan(
     val price: Int,
 )
 
+data class BoosterOrder(
+    val id: String,
+    val mode: String,
+    val qr: String,
+    val hint: String,
+    val amount: Int,
+)
+
 class BoosterApiException(val status: Int, message: String) : Exception(message)
 
 object BoosterApi {
@@ -98,6 +106,23 @@ object BoosterApi {
     fun redeem(token: String, code: String): BoosterUser = parseUser(
         request("/api/redeem", JSONObject().put("code", code), token)
     )
+
+    fun createOrder(token: String, planId: String): BoosterOrder {
+        val json = request("/api/pay/create", JSONObject().put("plan", planId), token)
+        val o = json.optJSONObject("order") ?: JSONObject()
+        return BoosterOrder(
+            id = o.optString("id"),
+            mode = json.optString("mode"),
+            qr = json.optString("qr"),
+            hint = json.optString("hint"),
+            amount = o.optInt("amount"),
+        )
+    }
+
+    fun queryOrder(token: String, orderId: String): String {
+        val json = request("/api/pay/query", JSONObject().put("order", orderId), token)
+        return json.optString("status")
+    }
 
     fun subscription(token: String): List<String> {
         val array = request("/api/sub", null, token).optJSONArray("links") ?: return emptyList()

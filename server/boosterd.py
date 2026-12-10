@@ -24,6 +24,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request
 from urllib.parse import parse_qsl, urlparse
@@ -108,6 +109,11 @@ def migrate():
         cols = [r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()]
         if "trade_no" not in cols:
             conn.execute("ALTER TABLE orders ADD COLUMN trade_no TEXT")
+        ucols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "uuid" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN uuid TEXT")
+            for r in conn.execute("SELECT id FROM users").fetchall():
+                conn.execute("UPDATE users SET uuid=? WHERE id=?", (str(uuid.uuid4()), r["id"]))
         if "pay_micro" not in cols:
             conn.execute("ALTER TABLE orders ADD COLUMN pay_micro INTEGER")
 
@@ -132,12 +138,36 @@ def user_public(row) -> dict:
     }
 
 
-def load_links():
+def load_nodes_file():
     try:
         with open(NODES_PATH, encoding="utf-8") as f:
-            return json.load(f).get("links", [])
+            return json.load(f)
     except FileNotFoundError:
-        return []
+        return {}
+
+
+def build_link_for_user(user_uuid: str) -> list:
+    """按模板给这个用户生成专属链接（UUID 是每个用户独立、可随时吊销的）。"""
+    data = load_nodes_file()
+    if data.get("links"):
+        return data["links"]  # 兼容旧的静态写法
+    out = []
+    for srv in data.get("servers", []):
+        from urllib.parse import quote
+        name = quote(srv.get("name", "node"))
+        out.append(
+            "vless://{uuid}@{host}:{port}?path={path}&security={sec}"
+            "&encryption=none&type={typ}#{name}".format(
+                uuid=user_uuid,
+                host=srv.get("host", ""),
+                port=srv.get("port", 443),
+                path=quote(srv.get("path", "/"), safe=""),
+                sec=srv.get("security", ""),
+                typ=srv.get("type", "ws"),
+                name=name,
+            )
+        )
+    return out
 
 
 def _http_json(url, data=None, headers=None, timeout=20):
@@ -361,7 +391,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(401, {"error": "未登录"})
                 if user["expire_at"] <= int(time.time()):
                     return self.send_json(403, {"error": "会员已到期，请先开通"})
-                return self.send_json(200, {"links": load_links()})
+                user_uuid = user["uuid"]
+                if not user_uuid:
+                    user_uuid = str(uuid.uuid4())
+                    with _lock, db() as conn2:
+                        conn2.execute("UPDATE users SET uuid=? WHERE id=?", (user_uuid, user["id"]))
+                return self.send_json(200, {
+                    "links": build_link_for_user(user_uuid),
+                    "uuid": user_uuid,
+                    "expireAt": user["expire_at"],
+                })
             if path == "/api/orders":
                 user = self.current_user(conn)
                 if not user:
@@ -372,6 +411,16 @@ class Handler(BaseHTTPRequestHandler):
                     (user["id"],),
                 ).fetchall()
                 return self.send_json(200, {"orders": [dict(r) for r in rows]})
+            if path == "/api/node/users":
+                if not ADMIN_TOKEN or self.headers.get("X-Admin") != ADMIN_TOKEN:
+                    return self.send_json(403, {"error": "无权限"})
+                rows = conn.execute(
+                    "SELECT id, uuid, expire_at FROM users WHERE expire_at > ? AND uuid IS NOT NULL",
+                    (int(time.time()),),
+                ).fetchall()
+                return self.send_json(200, {"users": [
+                    {"id": r["id"], "uuid": r["uuid"], "expireAt": r["expire_at"]} for r in rows
+                ]})
             if path in ("/", "/health"):
                 return self.send_json(200, {"ok": True, "service": "boosterd"})
         return self.send_json(404, {"error": "not found"})

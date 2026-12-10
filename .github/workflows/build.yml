@@ -100,6 +100,9 @@ jobs:
       - name: 换包名 / 名字 / 图标
         run: bash rebrand.sh upstream
 
+      - name: 换成一键加速首页
+        run: bash ui.sh upstream
+
       - name: 生成签名密钥
         run: |
           keytool -genkeypair -keystore booster.jks -alias booster \

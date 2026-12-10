@@ -1,0 +1,430 @@
+package com.v2ray.ang.booster
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.v2ray.ang.ui.mobile.main.MainAction
+import com.v2ray.ang.ui.mobile.main.component.BoosterHome
+import com.v2ray.ang.ui.mobile.main.component.MainDestination
+import com.v2ray.ang.vm.MainViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val UiBrand = Color(0xFFFF7A18)
+private val UiDeep = Color(0xFFC63A00)
+private val UiBgTop = Color(0xFF171310)
+private val UiBgMid = Color(0xFF0F0C0A)
+private val UiText = Color(0xFFF7F3EF)
+private val UiMuted = Color(0xFF9C948D)
+private val UiCard = Color(0xFF221C18)
+
+private fun dateText(epochSec: Long): String {
+    if (epochSec <= 0L) return "未开通"
+    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+    return fmt.format(Date(epochSec * 1000))
+}
+
+@Composable
+fun BoosterRoot(
+    mainViewModel: MainViewModel,
+    onAction: (MainAction) -> Unit,
+    onNavigate: (MainDestination) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var token by remember { mutableStateOf(BoosterStore.token(context)) }
+    var user by remember { mutableStateOf(BoosterStore.cachedUser(context)) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var plans by remember { mutableStateOf<List<BoosterPlan>>(emptyList()) }
+
+    LaunchedEffect(token) {
+        val t = token ?: return@LaunchedEffect
+        busy = true
+        error = null
+        runCatching { withContext(Dispatchers.IO) { BoosterApi.me(t) } }
+            .onSuccess {
+                user = it
+                BoosterStore.saveUser(context, it)
+            }
+            .onFailure {
+                val e = it
+                if (e is BoosterApiException && e.status == 401) {
+                    BoosterStore.logout(context)
+                    token = null
+                    user = null
+                } else {
+                    error = e.message ?: "无法连接服务器"
+                }
+            }
+        busy = false
+    }
+
+    LaunchedEffect(token, user?.active, user?.expireAt) {
+        val t = token ?: return@LaunchedEffect
+        if (user?.active != true) return@LaunchedEffect
+        val signature = "$t:${user?.expireAt}"
+        if (BoosterStore.importedSignature(context) == signature) return@LaunchedEffect
+        val links = runCatching {
+            withContext(Dispatchers.IO) { BoosterApi.subscription(t) }
+        }.getOrNull() ?: return@LaunchedEffect
+        if (links.isNotEmpty()) {
+            onAction(MainAction.ImportBatchConfig(links.joinToString("\n")))
+            BoosterStore.markImported(context, signature)
+        }
+    }
+
+    LaunchedEffect(token) {
+        if (token == null) return@LaunchedEffect
+        if (plans.isEmpty()) {
+            plans = runCatching {
+                withContext(Dispatchers.IO) { BoosterApi.plans() }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    when {
+        token == null -> AuthScreen(
+            busy = busy,
+            error = error,
+            onSubmit = { username, password, register ->
+                busy = true
+                error = null
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            if (register) BoosterApi.register(username, password)
+                            else BoosterApi.login(username, password)
+                        }
+                    }.onSuccess { (newToken, newUser) ->
+                        BoosterStore.saveSession(context, newToken, newUser)
+                        token = newToken
+                        user = newUser
+                    }.onFailure {
+                        error = it.message ?: "请求失败"
+                    }
+                    busy = false
+                }
+            }
+        )
+
+        user?.active != true -> PaywallScreen(
+            user = user,
+            plans = plans,
+            busy = busy,
+            error = error,
+            onRedeem = { code ->
+                val t = token
+                if (t != null) {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) { BoosterApi.redeem(t, code) }
+                        }.onSuccess {
+                            user = it
+                            BoosterStore.saveUser(context, it)
+                        }.onFailure {
+                            error = it.message ?: "兑换失败"
+                        }
+                        busy = false
+                    }
+                }
+            },
+            onRefresh = {
+                val t = token
+                if (t != null) {
+                    busy = true
+                    scope.launch {
+                        runCatching { withContext(Dispatchers.IO) { BoosterApi.me(t) } }
+                            .onSuccess {
+                                user = it
+                                BoosterStore.saveUser(context, it)
+                                error = null
+                            }
+                            .onFailure { error = it.message ?: "刷新失败" }
+                        busy = false
+                    }
+                }
+            },
+            onLogout = {
+                BoosterStore.logout(context)
+                token = null
+                user = null
+            }
+        )
+
+        else -> BoosterHome(mainViewModel, onAction, onNavigate)
+    }
+}
+
+@Composable
+private fun AuthScreen(
+    busy: Boolean,
+    error: String?,
+    onSubmit: (String, String, Boolean) -> Unit,
+) {
+    var register by remember { mutableStateOf(false) }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(UiBgTop, UiBgMid)))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(Modifier.height(96.dp))
+            Box(
+                modifier = Modifier
+                    .width(72.dp)
+                    .height(72.dp)
+                    .clip(CircleShape)
+                    .background(Brush.radialGradient(listOf(UiBrand, UiDeep)))
+            )
+            Spacer(Modifier.height(22.dp))
+            Text(
+                text = "極速加速器",
+                color = UiText,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (register) "註冊後開通會員即可使用" else "登入你的帳號",
+                color = UiMuted,
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(34.dp))
+
+            OutlinedTextField(
+                value = username,
+                onValueChange = { username = it },
+                label = { Text("用户名") },
+                singleLine = true,
+                colors = fieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("密码") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                colors = fieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (error != null) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = error,
+                    color = Color(0xFFFF6B6B),
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            Button(
+                onClick = { onSubmit(username.trim(), password, register) },
+                enabled = !busy && username.isNotBlank() && password.length >= 6,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = UiBrand),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+            ) {
+                Text(if (busy) "请稍候…" else if (register) "註冊並登入" else "登入")
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = if (register) "已有帳號？返回登入" else "還沒有帳號？註冊一個",
+                color = UiMuted,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .clickable { register = !register }
+                    .padding(8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PaywallScreen(
+    user: BoosterUser?,
+    plans: List<BoosterPlan>,
+    busy: Boolean,
+    error: String?,
+    onRedeem: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onLogout: () -> Unit,
+) {
+    var code by remember { mutableStateOf("") }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(UiBgTop, UiBgMid)))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+        ) {
+            Spacer(Modifier.height(58.dp))
+            Text(text = "開通會員", color = UiText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "${user?.username ?: ""} · 到期 ${dateText(user?.expireAt ?: 0L)}",
+                color = UiMuted,
+                fontSize = 13.sp
+            )
+
+            Spacer(Modifier.height(22.dp))
+            plans.forEach { plan ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 5.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(UiCard)
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(plan.name, color = UiText, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.height(3.dp))
+                        Text("${plan.days} 天", color = UiMuted, fontSize = 12.sp)
+                    }
+                    Text("¥${plan.price}", color = UiBrand, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            if (plans.isEmpty()) {
+                Text("方案加载中…（需要服务器可达）", color = UiMuted, fontSize = 12.sp)
+            }
+
+            Spacer(Modifier.height(26.dp))
+            Text(text = "卡密兌換", color = UiText, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = code,
+                onValueChange = { code = it.uppercase() },
+                label = { Text("輸入卡密，例如 BST-XXXX") },
+                singleLine = true,
+                colors = fieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = { onRedeem(code.trim()) },
+                enabled = !busy && code.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = UiBrand),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Text("兌換並開通")
+            }
+
+            if (error != null) {
+                Spacer(Modifier.height(10.dp))
+                Text(error, color = Color(0xFFFF6B6B), fontSize = 12.sp)
+            }
+
+            Spacer(Modifier.height(20.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "刷新狀態",
+                    color = UiMuted,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(UiCard)
+                        .clickable { onRefresh() }
+                        .padding(vertical = 13.dp),
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "退出登入",
+                    color = UiMuted,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(UiCard)
+                        .clickable { onLogout() }
+                        .padding(vertical = 13.dp),
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(Modifier.height(40.dp))
+        }
+    }
+}
+
+@Composable
+private fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = UiText,
+    unfocusedTextColor = UiText,
+    focusedLabelColor = UiBrand,
+    unfocusedLabelColor = UiMuted,
+    focusedBorderColor = UiBrand,
+    unfocusedBorderColor = Color(0xFF3A322C),
+    cursorColor = UiBrand,
+)

@@ -1,0 +1,126 @@
+name: Build Booster APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 应用显示名
+        default: 極速加速器
+        required: true
+        type: string
+      app_id:
+        description: applicationId（包名必须唯一，别和已装的冲突）
+        default: com.speedcat.boost
+        required: true
+        type: string
+      abi:
+        description: 架构
+        default: arm64-v8a
+        required: true
+        type: choice
+        options:
+          - arm64-v8a
+          - all
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '30.0.16248370'
+      APP_NAME: ${{ inputs.app_name }}
+      APP_ID: ${{ inputs.app_id }}
+
+    steps:
+      - name: 取本仓库
+        uses: actions/checkout@v7
+
+      - name: 拉上游 v2rayNG 源码
+        run: git clone --recursive --depth 1 https://github.com/2dust/v2rayNG.git upstream
+
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
+          cmdline-tools-version: '14742923'
+          packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
+
+      - name: 接受 SDK 许可
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: 安装 NDK
+        run: |
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            --channel=0 --install "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: 缓存 tunnel 库
+        id: cache-hevtun
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/upstream/libs
+          key: hevtun-${{ runner.os }}-${{ env.NDK_VERSION }}
+
+      - name: 编译 libhevtun（TUN 隧道核心）
+        if: steps.cache-hevtun.outputs.cache-hit != 'true'
+        run: bash upstream/compile-hevtun.sh
+
+      - name: 放入 libhevtun
+        run: cp -r "$GITHUB_WORKSPACE/upstream/libs" "$GITHUB_WORKSPACE/upstream/V2rayNG/app"
+
+      - name: 下载 libv2ray.aar（Xray 内核）
+        run: |
+          TAG=$(curl -s https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest \
+            | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])" || echo "")
+          mkdir -p upstream/V2rayNG/app/libs
+          for T in "$TAG" "v26.12.2" "v26.11.26"; do
+            [ -z "$T" ] && continue
+            echo "尝试内核版本: $T"
+            if curl -fL --retry 3 -o upstream/V2rayNG/app/libs/libv2ray.aar \
+              "https://github.com/2dust/AndroidLibXrayLite/releases/download/$T/libv2ray.aar"; then
+              echo "内核 OK: $T"; break
+            fi
+          done
+          test -s upstream/V2rayNG/app/libs/libv2ray.aar || { echo "内核下载失败"; exit 1; }
+          ls -lh upstream/V2rayNG/app/libs/
+
+      - name: 安装 Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 换包名 / 名字 / 图标
+        run: bash rebrand.sh upstream
+
+      - name: 生成签名密钥
+        run: |
+          keytool -genkeypair -keystore booster.jks -alias booster \
+            -storepass booster123 -keypass booster123 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Booster, O=Booster, C=HK"
+
+      - name: 编译 APK
+        run: |
+          cd "$GITHUB_WORKSPACE/upstream/V2rayNG"
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          chmod +x gradlew
+          ABI_ARG=""
+          if [ "${{ inputs.abi }}" = "arm64-v8a" ]; then
+            ABI_ARG="-PABI_FILTERS=arm64-v8a"
+          fi
+          ./gradlew assemblePlaystoreRelease --no-daemon \
+            -PNDK_VERSION="$NDK_VERSION" $ABI_ARG \
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/booster.jks" \
+            -Pandroid.injected.signing.store.password=booster123 \
+            -Pandroid.injected.signing.key.alias=booster \
+            -Pandroid.injected.signing.key.password=booster123
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: booster-apk
+          path: ${{ github.workspace }}/upstream/V2rayNG/app/build/outputs/apk/playstore/release/*.apk
+          if-no-files-found: error

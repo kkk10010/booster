@@ -43,10 +43,12 @@ BSC_RPC = os.environ.get("BSC_RPC", "https://bsc-rpc.publicnode.com")
 ORDER_TTL = int(os.environ.get("ORDER_TTL", "1800"))
 _reg_hits = {}  # ip -> [timestamps]
 PLANS = [
-    {"id": "month", "name": "月卡", "days": 30, "price": 15},
-    {"id": "quarter", "name": "季卡", "days": 92, "price": 39},
-    {"id": "year", "name": "年卡", "days": 365, "price": 128},
+    {"id": "month", "name": "月卡", "days": 30, "price": 5},
+    {"id": "quarter", "name": "季卡", "days": 92, "price": 12},
+    {"id": "year", "name": "年卡", "days": 365, "price": 35},
 ]
+# 到账金额允许的正负偏差（USDT），0.5 表示 4.5~5.5 都算月卡
+TOLERANCE_MICRO = int(float(os.environ.get("USDT_TOLERANCE", "0.5")) * 1_000_000)
 
 _lock = threading.Lock()
 
@@ -83,6 +85,13 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at INTEGER NOT NULL,
                 paid_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS payments (
+                txid TEXT PRIMARY KEY,
+                chain TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                value_micro INTEGER NOT NULL,
+                seen_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS codes (
                 code TEXT PRIMARY KEY,
@@ -140,16 +149,17 @@ def _http_json(url, data=None, headers=None, timeout=20):
         return json.loads(resp.read().decode())
 
 
-def tron_find_payment(amount_micro: int, since_ms: int) -> str:
+def tron_find_payment(amount_micro: int, since_ms: int, tol: int = 0):
     """查 TRC20 USDT 是否有金额完全匹配的入账，返回 txid。"""
+    out = []
     if not USDT_TRON_ADDRESS:
-        return ""
+        return out
     url = (f"https://api.trongrid.io/v1/accounts/{USDT_TRON_ADDRESS}"
            f"/transactions/trc20?only_to=true&limit=50&min_timestamp={since_ms}")
     try:
         data = _http_json(url)
     except Exception:
-        return ""
+        return out
     for item in data.get("data", []):
         if (item.get("token_info", {}).get("address") != USDT_TRON_CONTRACT):
             continue
@@ -157,20 +167,21 @@ def tron_find_payment(amount_micro: int, since_ms: int) -> str:
             value = int(item.get("value", "0"))
         except ValueError:
             continue
-        if value == amount_micro:
-            return item.get("transaction_id", "")
-    return ""
+        if abs(value - amount_micro) <= tol:
+            out.append((item.get("transaction_id", ""), value))
+    return out
 
 
-def bsc_find_payment(amount_micro: int, lookback_blocks: int = 1200) -> str:
+def bsc_find_payment(amount_micro: int, lookback_blocks: int = 1200, tol: int = 0):
     """查 BEP20 USDT 入账（eth_getLogs，Transfer 事件 topic2 = 收款地址）。"""
+    out = []
     if not USDT_BSC_ADDRESS:
-        return ""
+        return out
     try:
         latest = int(_http_json(BSC_RPC, {"jsonrpc": "2.0", "method": "eth_blockNumber",
                                           "params": [], "id": 1})["result"], 16)
     except Exception:
-        return ""
+        return out
     topic_to = "0x" + "0" * 24 + USDT_BSC_ADDRESS.lower().replace("0x", "")
     payload = {
         "jsonrpc": "2.0", "id": 1, "method": "eth_getLogs",
@@ -184,15 +195,16 @@ def bsc_find_payment(amount_micro: int, lookback_blocks: int = 1200) -> str:
     try:
         result = _http_json(BSC_RPC, payload).get("result", [])
     except Exception:
-        return ""
-    target_wei = amount_micro * 10 ** 12  # BSC USDT 是 18 位小数
+        return out
     for log in result:
         try:
-            if int(log.get("data", "0x0"), 16) == target_wei:
-                return log.get("transactionHash", "")
+            wei = int(log.get("data", "0x0"), 16)
         except ValueError:
             continue
-    return ""
+        value_micro = wei // 10 ** 12  # BSC USDT 是 18 位小数
+        if abs(value_micro - amount_micro) <= tol:
+            out.append((log.get("transactionHash", ""), value_micro))
+    return out
 
 
 def grant(order_id: str, txid: str) -> dict:
@@ -202,22 +214,46 @@ def grant(order_id: str, txid: str) -> dict:
     return res
 
 
+def used_txids() -> set:
+    with db() as conn:
+        return {r["txid"] for r in conn.execute("SELECT txid FROM payments").fetchall()}
+
+
+def record_payment(txid: str, chain: str, order_id: str, value_micro: int):
+    with _lock, db() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO payments (txid,chain,order_id,value_micro,seen_at) VALUES (?,?,?,?,?)",
+            (txid, chain, order_id, value_micro, int(time.time())),
+        )
+
+
 def scan_pending_orders():
     now = int(time.time())
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM orders WHERE status='pending' AND created_at > ? ORDER BY created_at DESC LIMIT 20",
+            "SELECT * FROM orders WHERE status='pending' AND created_at > ? ORDER BY created_at ASC LIMIT 20",
             (now - ORDER_TTL,),
         ).fetchall()
+    if not rows:
+        return
+    seen = used_txids()
     for row in rows:
-        micro = row["pay_micro"]
-        if not micro:
+        with db() as conn:
+            cur = conn.execute("SELECT status FROM orders WHERE id=?", (row["id"],)).fetchone()
+        if not cur or cur["status"] == "paid":
             continue
-        txid = tron_find_payment(micro, (row["created_at"] - 60) * 1000)
-        if not txid:
-            txid = bsc_find_payment(micro)
-        if txid:
+        micro = row["pay_micro"] or row["amount"] * 1_000_000
+        since = (row["created_at"] - 60) * 1000
+        candidates = [("TRON", t, v) for t, v in tron_find_payment(micro, since, TOLERANCE_MICRO)]
+        if not candidates:
+            candidates = [("BSC", t, v) for t, v in bsc_find_payment(micro, 1200, TOLERANCE_MICRO)]
+        for chain, txid, value in candidates:
+            if not txid or txid in seen:
+                continue
+            record_payment(txid, chain, row["id"], value)
+            seen.add(txid)
             grant(row["id"], txid)
+            break
 
 
 def scanner_loop():
@@ -436,14 +472,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not plan:
                     return self.send_json(400, {"error": "方案不存在"})
                 order_id = "BO" + secrets.token_hex(6).upper()
-                offset = int(order_id[2:6], 16) % 900 + 100  # 尾数用来区分同价订单
-                pay_micro = plan["price"] * 1_000_000 + offset
+                pay_micro = plan["price"] * 1_000_000
                 conn.execute(
                     "INSERT INTO orders (id,user_id,plan_id,amount,days,status,created_at,pay_micro) "
                     "VALUES (?,?,?,?,?, 'pending', ?, ?)",
                     (order_id, user["id"], plan["id"], plan["price"], plan["days"], now, pay_micro),
                 )
-            amount_text = "%.6f" % (pay_micro / 1_000_000)
+            amount_text = "%d" % plan["price"]
             methods = []
             if USDT_TRON_ADDRESS:
                 methods.append({
@@ -461,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                 "order": {"id": order_id, "amount": plan["price"], "payAmount": amount_text,
                           "plan": plan["name"], "days": plan["days"], "status": "pending"},
                 "methods": methods,
-                "hint": "请转账 " + amount_text + " USDT（务必精确到 6 位小数），到账自动开通",
+                "hint": "请转账 " + str(plan["price"]) + " USDT（±0.5 内都算，到账自动开通）",
                 "ttl": ORDER_TTL,
             })
 
@@ -479,9 +514,18 @@ class Handler(BaseHTTPRequestHandler):
                 micro = row["pay_micro"]
                 created = row["created_at"]
             if status != "paid" and micro:
-                txid = tron_find_payment(micro, (created - 60) * 1000) or bsc_find_payment(micro)
-                if txid:
-                    grant(order_id, txid)
+                seen = used_txids()
+                found = None
+                for t, v in tron_find_payment(micro, (created - 60) * 1000, TOLERANCE_MICRO):
+                    if t and t not in seen:
+                        found = ("TRON", t, v); break
+                if not found:
+                    for t, v in bsc_find_payment(micro, 1200, TOLERANCE_MICRO):
+                        if t and t not in seen:
+                            found = ("BSC", t, v); break
+                if found:
+                    record_payment(found[1], found[0], order_id, found[2])
+                    grant(order_id, found[1])
                     status = "paid"
             return self.send_json(200, {"order": order_id, "status": status})
 

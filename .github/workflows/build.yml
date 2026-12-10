@@ -21,6 +21,11 @@ on:
         options:
           - arm64-v8a
           - all
+      api_base:
+        description: 会员后端地址（例 http://43.133.163.185:8080）
+        default: http://127.0.0.1:8080
+        required: false
+        type: string
       core_tag:
         description: Xray 内核版本（v26.6.27 已验证：可用且不强制 VLESS+TLS）
         default: v26.6.27
@@ -37,6 +42,7 @@ jobs:
       NDK_VERSION: '30.0.16248370'
       APP_NAME: ${{ inputs.app_name }}
       APP_ID: ${{ inputs.app_id }}
+      API_BASE: ${{ inputs.api_base }}
 
     steps:
       - name: 取本仓库

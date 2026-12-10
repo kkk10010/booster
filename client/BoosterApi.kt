@@ -21,12 +21,19 @@ data class BoosterPlan(
     val price: Int,
 )
 
+data class PayMethod(
+    val chain: String,
+    val network: String,
+    val address: String,
+    val amount: String,
+)
+
 data class BoosterOrder(
     val id: String,
-    val mode: String,
-    val qr: String,
-    val hint: String,
     val amount: Int,
+    val payAmount: String,
+    val hint: String,
+    val methods: List<PayMethod>,
 )
 
 class BoosterApiException(val status: Int, message: String) : Exception(message)
@@ -110,12 +117,22 @@ object BoosterApi {
     fun createOrder(token: String, planId: String): BoosterOrder {
         val json = request("/api/pay/create", JSONObject().put("plan", planId), token)
         val o = json.optJSONObject("order") ?: JSONObject()
+        val arr = json.optJSONArray("methods")
+        val methods = if (arr == null) emptyList() else (0 until arr.length()).map { i ->
+            val m = arr.getJSONObject(i)
+            PayMethod(
+                chain = m.optString("chain"),
+                network = m.optString("network"),
+                address = m.optString("address"),
+                amount = m.optString("amount"),
+            )
+        }
         return BoosterOrder(
             id = o.optString("id"),
-            mode = json.optString("mode"),
-            qr = json.optString("qr"),
-            hint = json.optString("hint"),
             amount = o.optInt("amount"),
+            payAmount = o.optString("payAmount"),
+            hint = json.optString("hint"),
+            methods = methods,
         )
     }
 

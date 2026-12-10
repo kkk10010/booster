@@ -1,5 +1,6 @@
 package com.v2ray.ang.booster
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -45,6 +47,7 @@ import com.v2ray.ang.ui.mobile.main.MainAction
 import com.v2ray.ang.ui.mobile.main.component.BoosterHome
 import com.v2ray.ang.ui.mobile.main.component.MainDestination
 import com.v2ray.ang.vm.MainViewModel
+import com.v2ray.ang.util.QRCodeDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -79,6 +82,7 @@ fun BoosterRoot(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var plans by remember { mutableStateOf<List<BoosterPlan>>(emptyList()) }
+    var order by remember { mutableStateOf<BoosterOrder?>(null) }
 
     LaunchedEffect(token) {
         val t = token ?: return@LaunchedEffect
@@ -155,6 +159,38 @@ fun BoosterRoot(
             plans = plans,
             busy = busy,
             error = error,
+            order = order,
+            onCloseOrder = { order = null },
+            onBuy = { planId ->
+                val t = token
+                if (t != null) {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        runCatching { withContext(Dispatchers.IO) { BoosterApi.createOrder(t, planId) } }
+                            .onSuccess { order = it }
+                            .onFailure { error = it.message ?: "下单失败" }
+                        busy = false
+                    }
+                }
+            },
+            onCheckPaid = {
+                val t = token
+                val o = order
+                if (t != null && o != null) {
+                    scope.launch {
+                        val st = runCatching {
+                            withContext(Dispatchers.IO) { BoosterApi.queryOrder(t, o.id) }
+                        }.getOrDefault("pending")
+                        if (st == "paid") {
+                            runCatching { withContext(Dispatchers.IO) { BoosterApi.me(t) } }
+                                .onSuccess { user = it; BoosterStore.saveUser(context, it); order = null }
+                        } else {
+                            error = "还没收到付款，稍后再试"
+                        }
+                    }
+                }
+            },
             onRedeem = { code ->
                 val t = token
                 if (t != null) {
@@ -308,6 +344,10 @@ private fun PaywallScreen(
     plans: List<BoosterPlan>,
     busy: Boolean,
     error: String?,
+    order: BoosterOrder?,
+    onCloseOrder: () -> Unit,
+    onBuy: (String) -> Unit,
+    onCheckPaid: () -> Unit,
     onRedeem: (String) -> Unit,
     onRefresh: () -> Unit,
     onLogout: () -> Unit,
@@ -342,6 +382,7 @@ private fun PaywallScreen(
                         .padding(vertical = 5.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(UiCard)
+                        .clickable { onBuy(plan.id) }
                         .padding(horizontal = 18.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -355,6 +396,70 @@ private fun PaywallScreen(
             }
             if (plans.isEmpty()) {
                 Text("方案加载中…（需要服务器可达）", color = UiMuted, fontSize = 12.sp)
+            }
+
+            if (order != null) {
+                Spacer(Modifier.height(22.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(UiCard)
+                        .padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "訂單 ${order.id} · ¥${order.amount}",
+                        color = UiText,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    val qrBitmap = remember(order.qr) {
+                        order.qr.takeIf { it.isNotBlank() }?.let { QRCodeDecoder.createQRCode(it, 560) }
+                    }
+                    if (qrBitmap != null) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "付款碼",
+                            modifier = Modifier
+                                .width(200.dp)
+                                .height(200.dp)
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    Text(
+                        text = order.hint,
+                        color = UiMuted,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(UiBrand)
+                                .clickable { onCheckPaid() }
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("我已付款", color = Color.White, fontSize = 13.sp)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF2E2721))
+                                .clickable { onCloseOrder() }
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("關閉", color = UiMuted, fontSize = 13.sp)
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(26.dp))

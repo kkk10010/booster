@@ -203,7 +203,7 @@ fun BoosterRoot(
                             runCatching { withContext(Dispatchers.IO) { BoosterApi.me(t) } }
                                 .onSuccess { user = it; BoosterStore.saveUser(context, it); order = null }
                         } else {
-                            error = "还没收到付款，稍后再试"
+                            error = "暫未查到轉帳，請確認金額與地址後再試"
                         }
                     }
                 }
@@ -416,9 +416,9 @@ private fun PaywallScreen(
                     Column(Modifier.weight(1f)) {
                         Text(plan.name, color = UiText, fontSize = 16.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(3.dp))
-                        Text("${plan.days} 天", color = UiMuted, fontSize = 12.sp)
+                        Text("${plan.days} 天 · 一次付款", color = UiMuted, fontSize = 12.sp)
                     }
-                    Text("¥${plan.price}", color = UiBrand, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("${plan.price} USDT", color = UiBrand, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 }
             }
             if (plans.isEmpty()) {
@@ -443,7 +443,7 @@ private fun PaywallScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "¥${order.amount}",
+                            text = "${order.amount} USDT",
                             color = UiBrand,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
@@ -504,7 +504,11 @@ private fun PaywallScreen(
                                 .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("我已轉帳", color = Color.White, fontSize = 13.sp)
+                            Text(
+                                if (busy) "查詢中…" else "我已轉帳",
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
                         }
                         Box(
                             modifier = Modifier

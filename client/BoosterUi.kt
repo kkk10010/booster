@@ -1,6 +1,5 @@
 package com.v2ray.ang.booster
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,7 +34,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -47,8 +48,8 @@ import com.v2ray.ang.ui.mobile.main.MainAction
 import com.v2ray.ang.ui.mobile.main.component.BoosterHome
 import com.v2ray.ang.ui.mobile.main.component.MainDestination
 import com.v2ray.ang.vm.MainViewModel
-import com.v2ray.ang.util.QRCodeDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -171,6 +172,21 @@ fun BoosterRoot(
                             .onSuccess { order = it }
                             .onFailure { error = it.message ?: "下单失败" }
                         busy = false
+                    }
+                }
+            },
+            onPoll = {
+                val t = token
+                val o = order
+                if (t != null && o != null) {
+                    scope.launch {
+                        val st = runCatching {
+                            withContext(Dispatchers.IO) { BoosterApi.queryOrder(t, o.id) }
+                        }.getOrDefault("pending")
+                        if (st == "paid") {
+                            runCatching { withContext(Dispatchers.IO) { BoosterApi.me(t) } }
+                                .onSuccess { user = it; BoosterStore.saveUser(context, it); order = null }
+                        }
                     }
                 }
             },
@@ -348,11 +364,21 @@ private fun PaywallScreen(
     onCloseOrder: () -> Unit,
     onBuy: (String) -> Unit,
     onCheckPaid: () -> Unit,
+    onPoll: () -> Unit,
     onRedeem: (String) -> Unit,
     onRefresh: () -> Unit,
     onLogout: () -> Unit,
 ) {
     var code by remember { mutableStateOf("") }
+    val context = LocalContext.current
+
+    LaunchedEffect(order?.id) {
+        if (order == null) return@LaunchedEffect
+        repeat(150) {
+            delay(6000)
+            onPoll()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -405,36 +431,68 @@ private fun PaywallScreen(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(UiCard)
-                        .padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .padding(18.dp)
                 ) {
-                    Text(
-                        text = "訂單 ${order.id} · ¥${order.amount}",
-                        color = UiText,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    val qrBitmap = remember(order.qr) {
-                        order.qr.takeIf { it.isNotBlank() }?.let { QRCodeDecoder.createQRCode(it, 560) }
-                    }
-                    if (qrBitmap != null) {
-                        Image(
-                            bitmap = qrBitmap.asImageBitmap(),
-                            contentDescription = "付款碼",
-                            modifier = Modifier
-                                .width(200.dp)
-                                .height(200.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "訂單 ${order.id}",
+                            color = UiText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
                         )
-                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "¥${order.amount}",
+                            color = UiBrand,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "應付 ${order.payAmount} USDT（金額必須完全一致）",
+                        color = UiMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    order.methods.forEach { m ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF1A1512))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(m.network, color = UiText, fontSize = 13.sp)
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = m.address,
+                                    color = UiMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "複製",
+                                color = UiBrand,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clickable { copyText(context, m.address) }
+                                    .padding(6.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
                     Text(
                         text = order.hint,
                         color = UiMuted,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center
+                        fontSize = 11.sp
                     )
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box(
                             modifier = Modifier
@@ -445,7 +503,7 @@ private fun PaywallScreen(
                                 .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("我已付款", color = Color.White, fontSize = 13.sp)
+                            Text("我已轉帳", color = Color.White, fontSize = 13.sp)
                         }
                         Box(
                             modifier = Modifier
@@ -533,3 +591,8 @@ private fun fieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedBorderColor = Color(0xFF3A322C),
     cursorColor = UiBrand,
 )
+
+private fun copyText(context: Context, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText("booster", text))
+}

@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.v2ray.ang.core.LauncherManager
 import com.v2ray.ang.ui.mobile.main.MainAction
 import com.v2ray.ang.ui.mobile.main.component.BoosterHome
 import com.v2ray.ang.ui.mobile.main.component.MainDestination
@@ -119,6 +120,30 @@ fun BoosterRoot(
         if (links.isNotEmpty()) {
             onAction(MainAction.ImportBatchConfig(links.joinToString("\n")))
             BoosterStore.markImported(context, signature)
+        }
+    }
+
+    // 会员到期：立即断开连接并清空已下发节点，直到重新充值
+    var wasActive by remember { mutableStateOf(BoosterStore.cachedUser(context)?.active == true) }
+    LaunchedEffect(user?.active, token) {
+        val active = user?.active == true
+        if (wasActive && !active && token != null) {
+            runCatching { LauncherManager.stopService(context) }
+            onAction(MainAction.RemoveAllServers)
+        }
+        wasActive = active
+    }
+
+    // 每 30 秒复核会员状态，到期立即生效
+    LaunchedEffect(token) {
+        val t = token ?: return@LaunchedEffect
+        while (true) {
+            delay(30_000)
+            runCatching { withContext(Dispatchers.IO) { BoosterApi.me(t) } }
+                .onSuccess {
+                    user = it
+                    BoosterStore.saveUser(context, it)
+                }
         }
     }
 

@@ -451,7 +451,7 @@ private fun PaywallScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "應付 ${order.payAmount} USDT（金額必須完全一致）",
+                        text = "應付 ${order.payAmount} USDT（多轉少轉 0.5 內都算）",
                         color = UiMuted,
                         fontSize = 12.sp
                     )

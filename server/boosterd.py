@@ -172,6 +172,12 @@ def tron_find_payment(amount_micro: int, since_ms: int, tol: int = 0):
     return out
 
 
+def bsc_lookback(created_at: int) -> int:
+    """按订单年龄估算需要回看的区块数（BSC 约 0.75s 一块），上限 5000。"""
+    age = max(0, int(time.time()) - int(created_at))
+    return min(5000, max(1200, int(age / 0.75) + 300))
+
+
 def bsc_find_payment(amount_micro: int, lookback_blocks: int = 1200, tol: int = 0):
     """查 BEP20 USDT 入账（eth_getLogs，Transfer 事件 topic2 = 收款地址）。"""
     out = []
@@ -246,7 +252,7 @@ def scan_pending_orders():
         since = (row["created_at"] - 60) * 1000
         candidates = [("TRON", t, v) for t, v in tron_find_payment(micro, since, TOLERANCE_MICRO)]
         if not candidates:
-            candidates = [("BSC", t, v) for t, v in bsc_find_payment(micro, 1200, TOLERANCE_MICRO)]
+            candidates = [("BSC", t, v) for t, v in bsc_find_payment(micro, bsc_lookback(row["created_at"]), TOLERANCE_MICRO)]
         for chain, txid, value in candidates:
             if not txid or txid in seen:
                 continue
@@ -520,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                     if t and t not in seen:
                         found = ("TRON", t, v); break
                 if not found:
-                    for t, v in bsc_find_payment(micro, 1200, TOLERANCE_MICRO):
+                    for t, v in bsc_find_payment(micro, bsc_lookback(created), TOLERANCE_MICRO):
                         if t and t not in seen:
                             found = ("BSC", t, v); break
                 if found:

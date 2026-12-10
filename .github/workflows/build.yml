@@ -21,6 +21,11 @@ on:
         options:
           - arm64-v8a
           - all
+      core_tag:
+        description: Xray 内核版本（默认 v26.1.31，避开新版 VLESS 强制 TLS 校验）
+        default: v26.1.31
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -75,7 +80,7 @@ jobs:
           TAG=$(curl -s https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest \
             | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])" || echo "")
           mkdir -p upstream/V2rayNG/app/libs
-          for T in "$TAG" "v26.12.2" "v26.11.26"; do
+          for T in "${{ inputs.core_tag }}" "$TAG" "v26.1.31" "v26.12.2"; do
             [ -z "$T" ] && continue
             echo "尝试内核版本: $T"
             if curl -fL --retry 3 -o upstream/V2rayNG/app/libs/libv2ray.aar \

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""生成加速器图标：闪电 + 速度线，橙色品牌渐变。
+"""生成加速器图标：闪电 + 速度线，橙色渐变。
+纯标准库实现（不依赖 Pillow），任何环境都能跑。
 用法: python3 icon.py <res目录>
 """
+import math
 import os
+import struct
 import sys
-
-from PIL import Image, ImageDraw
+import zlib
 
 BRAND = (255, 122, 24)
 BRAND_DARK = (198, 58, 0)
-WHITE = (255, 255, 255, 255)
 
 BOLT = [
     (0.60, 0.02),
@@ -20,89 +21,161 @@ BOLT = [
     (0.56, 0.40),
 ]
 
-SS = 4  # supersample
+# 速度线（旋转矩形，用中心线段 + 半宽表示）
+LINES = [((0.075, 0.335), (0.185, 0.225), 0.016),
+         ((0.105, 0.455), (0.195, 0.355), 0.013)]
+
+SS = 3  # 超采样
 
 
-def gradient(size, c1, c2):
-    img = Image.new("RGBA", (size, size))
-    px = img.load()
-    for y in range(size):
-        for x in range(size):
-            t = (x * 0.35 + y * 0.65) / (size - 1)
-            px[x, y] = (
-                int(c1[0] + (c2[0] - c1[0]) * t),
-                int(c1[1] + (c2[1] - c1[1]) * t),
-                int(c1[2] + (c2[2] - c1[2]) * t),
-                255,
-            )
-    return img
+def scale_poly(w, h, s):
+    return [((x - 0.5) * w * s + w / 2, (y - 0.5) * h * s + h / 2) for x, y in BOLT]
 
 
-def bolt_points(box, scale=1.0):
-    w, h = box
-    pts = []
-    for x, y in BOLT:
-        pts.append(((x - 0.5) * w * scale + w / 2, (y - 0.5) * h * scale + h / 2))
-    return pts
+def line_quad(p1, p2, half_w, w, h):
+    """把线段扩成四边形（归一化坐标），再缩放到像素。"""
+    (x1, y1), (x2, y2) = p1, p2
+    dx, dy = x2 - x1, y2 - y1
+    L = math.hypot(dx, dy) or 1.0
+    nx, ny = -dy / L * half_w, dx / L * half_w
+    pts = [(x1 + nx, y1 + ny), (x2 + nx, y2 + ny), (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)]
+    return [(x * w, y * h) for x, y in pts]
 
 
-def speed_lines(draw, size, color):
-    """左上角两道斜线，暗示速度。"""
-    w = size * 0.030
-    for i, (x0, y0, x1, y1) in enumerate(
-        [(0.07, 0.34, 0.19, 0.22), (0.10, 0.46, 0.20, 0.36)]
-    ):
-        draw.line(
-            [(x0 * size, y0 * size), (x1 * size, y1 * size)],
-            fill=color,
-            width=max(1, int(w * (1 - i * 0.25))),
-        )
+def spans(poly, y):
+    """扫描线求多边形在该行的内部区间。"""
+    xs = []
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y):
+            xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+    xs.sort()
+    return [(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
 
 
-def legacy(size):
-    s = size * SS
-    img = gradient(s, BRAND, BRAND_DARK)
-    mask = Image.new("L", (s, s), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        [0, 0, s - 1, s - 1], radius=int(s * 0.30), fill=255
-    )
-    img.putalpha(mask)
-    d = ImageDraw.Draw(img)
-    speed_lines(d, s, (255, 255, 255, 110))
-    d.polygon(bolt_points((s * 0.66, s * 0.66), 1.0), fill=WHITE)
-    return img.resize((size, size), Image.LANCZOS)
+def lerp(a, b, t):
+    return a + (b - a) * t
 
 
-def round_icon(size):
-    s = size * SS
-    img = gradient(s, BRAND, BRAND_DARK)
-    mask = Image.new("L", (s, s), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, s - 1, s - 1], fill=255)
-    img.putalpha(mask)
-    d = ImageDraw.Draw(img)
-    d.polygon(bolt_points((s * 0.60, s * 0.60), 1.0), fill=WHITE)
-    return img.resize((size, size), Image.LANCZOS)
+def render(kind, size):
+    if kind == "banner":
+        w, h = 320, 180
+    else:
+        w = h = size
+    S = SS
+    W, H = w * S, h * S
+
+    if kind == "banner":
+        poly_scale = 0.52
+    elif kind == "legacy":
+        poly_scale = 0.66
+    elif kind == "round":
+        poly_scale = 0.62
+    else:
+        poly_scale = 0.54
+    bolt = scale_poly(W, H, poly_scale)
+    line_polys = [line_quad(p1, p2, half, W, H) for p1, p2, half in LINES]
+
+    radius = W * 0.30
+    cx, cy, R = W / 2.0, H / 2.0, min(W, H) / 2.0
+
+    out = bytearray(w * h * 4)
+
+    for oy in range(h):
+        # 累积缓冲：每个输出像素 4 个浮点
+        acc = [0.0] * (w * 4)
+        for sy in range(S):
+            py = oy * S + sy + 0.5
+            # 背景横向区间
+            if kind == "legacy":
+                if radius <= py <= H - radius:
+                    xa, xb = 0.0, W
+                else:
+                    d = radius - py if py < radius else py - (H - radius)
+                    if d >= radius:
+                        xa = xb = 0.0
+                    else:
+                        dx = math.sqrt(max(0.0, radius * radius - d * d))
+                        xa, xb = radius - dx, W - radius + dx
+            elif kind == "round":
+                d = abs(py - cy)
+                if d >= R:
+                    xa = xb = 0.0
+                else:
+                    half = math.sqrt(R * R - d * d)
+                    xa, xb = cx - half, cx + half
+            elif kind == "banner":
+                xa, xb = 0.0, W
+            else:  # foreground
+                xa = xb = 0.0
+
+            bolt_spans = spans(bolt, py)
+            line_spans = [sp for lp in line_polys for sp in spans(lp, py)]
+
+            for ox in range(w):
+                for sx in range(S):
+                    px = ox * S + sx + 0.5
+                    r = g = b = a = 0.0
+                    if xa <= px <= xb:
+                        t = (px * 0.35 + py * 0.65) / max(1.0, W - 1.0)
+                        r, g, b = (lerp(BRAND[0], BRAND_DARK[0], t),
+                                   lerp(BRAND[1], BRAND_DARK[1], t),
+                                   lerp(BRAND[2], BRAND_DARK[2], t))
+                        a = 255.0
+                        if kind == "legacy":
+                            for s0, s1 in line_spans:
+                                if s0 <= px <= s1:
+                                    al = 110 / 255.0
+                                    r, g, b = lerp(r, 255, al), lerp(g, 255, al), lerp(b, 255, al)
+                                    break
+                    if kind == "foreground":
+                        if any(s0 <= px <= s1 for s0, s1 in bolt_spans):
+                            r = g = b = 255.0
+                            a = 255.0
+                    else:
+                        if a > 0 and any(s0 <= px <= s1 for s0, s1 in bolt_spans):
+                            r = g = b = 255.0
+                    i = ox * 4
+                    acc[i] += r
+                    acc[i + 1] += g
+                    acc[i + 2] += b
+                    acc[i + 3] += a
+
+        n = S * S
+        base = oy * w * 4
+        for ox in range(w):
+            i = ox * 4
+            al = acc[i + 3] / n
+            if al <= 0.5:
+                continue  # 全透明
+            # 反预乘：颜色按 alpha 加权平均
+            wr = acc[i] / n
+            wg = acc[i + 1] / n
+            wb = acc[i + 2] / n
+            k = al / 255.0
+            out[base + i] = max(0, min(255, int(wr / k + 0.5)))
+            out[base + i + 1] = max(0, min(255, int(wg / k + 0.5)))
+            out[base + i + 2] = max(0, min(255, int(wb / k + 0.5)))
+            out[base + i + 3] = max(0, min(255, int(al + 0.5)))
+    return w, h, out
 
 
-def foreground(size):
-    s = size * SS
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    # 安全区 66/108 ≈ 0.61，留一点内缩
-    d.polygon(bolt_points((s * 0.54, s * 0.54), 1.0), fill=WHITE)
-    return img.resize((size, size), Image.LANCZOS)
+def png_bytes(w, h, rgba):
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        raw += rgba[y * w * 4:(y + 1) * w * 4]
 
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-def banner(size_w, size_h):
-    s = max(size_w, size_h) * SS
-    img = gradient(s, BRAND, BRAND_DARK).resize((size_w * SS, size_h * SS))
-    d = ImageDraw.Draw(img)
-    box = (size_h * SS * 0.7, size_h * SS * 0.7)
-    d.polygon(
-        bolt_points(box, 1.0),
-        fill=WHITE,
-    )
-    return img.resize((size_w, size_h), Image.LANCZOS)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
 
 
 DENSITIES = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
@@ -111,16 +184,20 @@ DENSITIES = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
 def main():
     res = sys.argv[1] if len(sys.argv) > 1 else "res"
     for dpi, px in DENSITIES.items():
-        d = os.path.join(res, f"mipmap-{dpi}")
+        d = os.path.join(res, "mipmap-" + dpi)
         os.makedirs(d, exist_ok=True)
-        legacy(px).save(os.path.join(d, "ic_launcher.png"))
-        round_icon(px).save(os.path.join(d, "ic_launcher_round.png"))
-        foreground(int(px * 2.25)).save(os.path.join(d, "ic_launcher_foreground.png"))
-    # TV banner（有的有有的没有，缺了也无所谓）
-    b = os.path.join(res, "mipmap-xhdpi")
-    if os.path.isdir(b):
-        banner(320, 180).save(os.path.join(b, "ic_banner.png"))
-    print("图标已生成")
+        for kind, name, size in (
+            ("legacy", "ic_launcher.png", px),
+            ("round", "ic_launcher_round.png", px),
+            ("foreground", "ic_launcher_foreground.png", int(px * 2.25)),
+        ):
+            w, h, buf = render(kind, size)
+            open(os.path.join(d, name), "wb").write(png_bytes(w, h, buf))
+    bdir = os.path.join(res, "mipmap-xhdpi")
+    if os.path.isdir(bdir):
+        w, h, buf = render("banner", 0)
+        open(os.path.join(bdir, "ic_banner.png"), "wb").write(png_bytes(w, h, buf))
+    print("图标已生成（纯标准库）")
 
 
 if __name__ == "__main__":

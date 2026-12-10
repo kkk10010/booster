@@ -35,14 +35,12 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 # 设置后注册必须填邀请码；留空表示不校验
 INVITE_CODE = os.environ.get("INVITE_CODE", "").strip().upper()
 REG_PER_IP_HOUR = int(os.environ.get("REG_PER_IP_HOUR", "5"))
-ALIPAY_APP_ID = os.environ.get("ALIPAY_APP_ID", "").strip()
-ALIPAY_PRIVATE_KEY = os.environ.get("ALIPAY_PRIVATE_KEY", "").strip()
-ALIPAY_PUBLIC_KEY = os.environ.get("ALIPAY_PUBLIC_KEY", "").strip()
-ALIPAY_NOTIFY_URL = os.environ.get("ALIPAY_NOTIFY_URL", "").strip()
-ALIPAY_GATEWAY = os.environ.get("ALIPAY_GATEWAY", "https://openapi.alipay.com/gateway.do").strip()
-ALIPAY_MOCK = os.environ.get("ALIPAY_MOCK", "") == "1"
-# 未配置支付宝时，下单走「手动确认」模式
-ALIPAY_READY = bool(ALIPAY_APP_ID and ALIPAY_PRIVATE_KEY and ALIPAY_PUBLIC_KEY)
+USDT_TRON_ADDRESS = os.environ.get("USDT_TRON_ADDRESS", "").strip()
+USDT_BSC_ADDRESS = os.environ.get("USDT_BSC_ADDRESS", "").strip()
+USDT_TRON_CONTRACT = os.environ.get("USDT_TRON_CONTRACT", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
+USDT_BSC_CONTRACT = os.environ.get("USDT_BSC_CONTRACT", "0x55d398326f99059fF775485246999027B3197955")
+BSC_RPC = os.environ.get("BSC_RPC", "https://bsc-rpc.publicnode.com")
+ORDER_TTL = int(os.environ.get("ORDER_TTL", "1800"))
 _reg_hits = {}  # ip -> [timestamps]
 PLANS = [
     {"id": "month", "name": "月卡", "days": 30, "price": 15},
@@ -101,6 +99,8 @@ def migrate():
         cols = [r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()]
         if "trade_no" not in cols:
             conn.execute("ALTER TABLE orders ADD COLUMN trade_no TEXT")
+        if "pay_micro" not in cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN pay_micro INTEGER")
 
 
 def hash_password(password: str, salt: str) -> str:
@@ -131,73 +131,102 @@ def load_links():
         return []
 
 
-def _pem(raw: str) -> bytes:
-    if "BEGIN" in raw:
-        return raw.replace("\\n", "\n").encode()
-    body = "\n".join(raw[i:i + 64] for i in range(0, len(raw), 64))
-    return f"-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n".encode()
-
-
-def _canonical(params: dict) -> str:
-    items = [(k, v) for k, v in params.items() if k not in ("sign", "sign_type") and v not in (None, "")]
-    return "&".join(f"{k}={v}" for k, v in sorted(items))
-
-
-def alipay_sign(params: dict) -> str:
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding
-    import base64
-    content = "&".join(
-        f"{k}={v}" for k, v in sorted(params.items()) if k != "sign" and v not in (None, "")
-    )
-    key = serialization.load_pem_private_key(_pem(ALIPAY_PRIVATE_KEY), password=None)
-    sig = key.sign(content.encode(), padding.PKCS1v15(), hashes.SHA256())
-    return base64.b64encode(sig).decode()
-
-
-def alipay_verify(params: dict) -> bool:
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding
-    import base64
-    sign = params.get("sign", "")
-    if not sign:
-        return False
-    try:
-        key = serialization.load_pem_public_key(_pem(ALIPAY_PUBLIC_KEY))
-        key.verify(
-            base64.b64decode(sign),
-            _canonical(params).encode(),
-            padding.PKCS1v15(),
-            hashes.SHA256(),
-        )
-        return True
-    except Exception:
-        return False
-
-
-def alipay_call(method: str, biz: dict) -> dict:
-    """调用支付宝网关（当前只用于预下单/查单）。"""
-    import urllib.parse
-    params = {
-        "app_id": ALIPAY_APP_ID,
-        "method": method,
-        "format": "JSON",
-        "charset": "utf-8",
-        "sign_type": "RSA2",
-        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.0",
-        "biz_content": json.dumps(biz, ensure_ascii=False, separators=(",", ":")),
-    }
-    if ALIPAY_NOTIFY_URL:
-        params["notify_url"] = ALIPAY_NOTIFY_URL
-    params["sign"] = alipay_sign(params)
-    body = urllib.parse.urlencode(params).encode()
+def _http_json(url, data=None, headers=None, timeout=20):
     req = urllib.request.Request(
-        ALIPAY_GATEWAY, data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded;charset=utf-8"},
+        url, data=json.dumps(data).encode() if data is not None else None,
+        headers=headers or {"Content-Type": "application/json", "User-Agent": "boosterd/1.0"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
+
+
+def tron_find_payment(amount_micro: int, since_ms: int) -> str:
+    """查 TRC20 USDT 是否有金额完全匹配的入账，返回 txid。"""
+    if not USDT_TRON_ADDRESS:
+        return ""
+    url = (f"https://api.trongrid.io/v1/accounts/{USDT_TRON_ADDRESS}"
+           f"/transactions/trc20?only_to=true&limit=50&min_timestamp={since_ms}")
+    try:
+        data = _http_json(url)
+    except Exception:
+        return ""
+    for item in data.get("data", []):
+        if (item.get("token_info", {}).get("address") != USDT_TRON_CONTRACT):
+            continue
+        try:
+            value = int(item.get("value", "0"))
+        except ValueError:
+            continue
+        if value == amount_micro:
+            return item.get("transaction_id", "")
+    return ""
+
+
+def bsc_find_payment(amount_micro: int, lookback_blocks: int = 1200) -> str:
+    """查 BEP20 USDT 入账（eth_getLogs，Transfer 事件 topic2 = 收款地址）。"""
+    if not USDT_BSC_ADDRESS:
+        return ""
+    try:
+        latest = int(_http_json(BSC_RPC, {"jsonrpc": "2.0", "method": "eth_blockNumber",
+                                          "params": [], "id": 1})["result"], 16)
+    except Exception:
+        return ""
+    topic_to = "0x" + "0" * 24 + USDT_BSC_ADDRESS.lower().replace("0x", "")
+    payload = {
+        "jsonrpc": "2.0", "id": 1, "method": "eth_getLogs",
+        "params": [{
+            "address": USDT_BSC_CONTRACT,
+            "fromBlock": hex(max(0, latest - lookback_blocks)),
+            "toBlock": "latest",
+            "topics": ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", None, topic_to],
+        }],
+    }
+    try:
+        result = _http_json(BSC_RPC, payload).get("result", [])
+    except Exception:
+        return ""
+    target_wei = amount_micro * 10 ** 12  # BSC USDT 是 18 位小数
+    for log in result:
+        try:
+            if int(log.get("data", "0x0"), 16) == target_wei:
+                return log.get("transactionHash", "")
+        except ValueError:
+            continue
+    return ""
+
+
+def grant(order_id: str, txid: str) -> dict:
+    res = confirm_order(order_id, txid)
+    if res.get("ok"):
+        print(f"[paid] {order_id} tx={txid} days={res.get('days')}", flush=True)
+    return res
+
+
+def scan_pending_orders():
+    now = int(time.time())
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE status='pending' AND created_at > ? ORDER BY created_at DESC LIMIT 20",
+            (now - ORDER_TTL,),
+        ).fetchall()
+    for row in rows:
+        micro = row["pay_micro"]
+        if not micro:
+            continue
+        txid = tron_find_payment(micro, (row["created_at"] - 60) * 1000)
+        if not txid:
+            txid = bsc_find_payment(micro)
+        if txid:
+            grant(row["id"], txid)
+
+
+def scanner_loop():
+    while True:
+        try:
+            scan_pending_orders()
+        except Exception as exc:
+            print("[scan] error:", exc, flush=True)
+        time.sleep(20)
 
 
 def confirm_order(order_id: str, online_trade_no: str = "") -> dict:
@@ -407,32 +436,34 @@ class Handler(BaseHTTPRequestHandler):
                 if not plan:
                     return self.send_json(400, {"error": "方案不存在"})
                 order_id = "BO" + secrets.token_hex(6).upper()
+                offset = int(order_id[2:6], 16) % 900 + 100  # 尾数用来区分同价订单
+                pay_micro = plan["price"] * 1_000_000 + offset
                 conn.execute(
-                    "INSERT INTO orders (id,user_id,plan_id,amount,days,status,created_at) "
-                    "VALUES (?,?,?,?,?, 'pending', ?)",
-                    (order_id, user["id"], plan["id"], plan["price"], plan["days"], now),
+                    "INSERT INTO orders (id,user_id,plan_id,amount,days,status,created_at,pay_micro) "
+                    "VALUES (?,?,?,?,?, 'pending', ?, ?)",
+                    (order_id, user["id"], plan["id"], plan["price"], plan["days"], now, pay_micro),
                 )
-            result = {
-                "order": {"id": order_id, "plan": plan, "amount": plan["price"]},
-                "mode": "manual",
-                "hint": "请扫描管理员收款码转账，备注订单号 " + order_id,
-            }
-            if ALIPAY_READY:
-                try:
-                    resp = alipay_call("alipay.trade.precreate", {
-                        "out_trade_no": order_id,
-                        "total_amount": "%.2f" % plan["price"],
-                        "subject": "極速加速器 " + plan["name"],
-                    })
-                    block = resp.get("alipay_trade_precreate_response", {})
-                    if block.get("code") == "10000" and block.get("qr_code"):
-                        result.update(mode="alipay", qr=block["qr_code"],
-                                      hint="用支付宝扫码支付，到账自动开通")
-                    else:
-                        result["payError"] = block.get("sub_msg") or block.get("msg") or "支付宝下单失败"
-                except Exception as exc:
-                    result["payError"] = str(exc)[:160]
-            return self.send_json(200, result)
+            amount_text = "%.6f" % (pay_micro / 1_000_000)
+            methods = []
+            if USDT_TRON_ADDRESS:
+                methods.append({
+                    "chain": "TRON", "network": "TRC20 USDT",
+                    "address": USDT_TRON_ADDRESS, "amount": amount_text,
+                    "contract": USDT_TRON_CONTRACT,
+                })
+            if USDT_BSC_ADDRESS:
+                methods.append({
+                    "chain": "BSC", "network": "BEP20 USDT",
+                    "address": USDT_BSC_ADDRESS, "amount": amount_text,
+                    "contract": USDT_BSC_CONTRACT,
+                })
+            return self.send_json(200, {
+                "order": {"id": order_id, "amount": plan["price"], "payAmount": amount_text,
+                          "plan": plan["name"], "days": plan["days"], "status": "pending"},
+                "methods": methods,
+                "hint": "请转账 " + amount_text + " USDT（务必精确到 6 位小数），到账自动开通",
+                "ttl": ORDER_TTL,
+            })
 
         if path == "/api/pay/query":
             order_id = (data.get("order") or "").strip().upper()
@@ -445,27 +476,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     return self.send_json(404, {"error": "订单不存在"})
                 status = row["status"]
-            if status != "paid" and ALIPAY_READY:
-                try:
-                    resp = alipay_call("alipay.trade.query", {"out_trade_no": order_id})
-                    block = resp.get("alipay_trade_query_response", {})
-                    if block.get("trade_status") in ("TRADE_SUCCESS", "TRADE_FINISHED"):
-                        confirm_order(order_id, block.get("trade_no", ""))
-                        status = "paid"
-                except Exception:
-                    pass
+                micro = row["pay_micro"]
+                created = row["created_at"]
+            if status != "paid" and micro:
+                txid = tron_find_payment(micro, (created - 60) * 1000) or bsc_find_payment(micro)
+                if txid:
+                    grant(order_id, txid)
+                    status = "paid"
             return self.send_json(200, {"order": order_id, "status": status})
-
-        if path == "/api/pay/alipay/notify":
-            form = self._form
-            if not alipay_verify(form):
-                return self.send_text(400, "invalid sign")
-            if ALIPAY_APP_ID and form.get("app_id") != ALIPAY_APP_ID:
-                return self.send_text(400, "app_id mismatch")
-            if form.get("trade_status") not in ("TRADE_SUCCESS", "TRADE_FINISHED"):
-                return self.send_text(200, "success")
-            res = confirm_order((form.get("out_trade_no") or "").upper(), form.get("trade_no", ""))
-            return self.send_text(200, "success" if res.get("ok") else "fail")
 
         if path == "/api/order":
             with db() as conn:
@@ -525,6 +543,9 @@ def main():
     args = ap.parse_args()
     init_db()
     migrate()
+    if USDT_TRON_ADDRESS or USDT_BSC_ADDRESS:
+        threading.Thread(target=scanner_loop, daemon=True).start()
+        print(f"USDT 自动到账检测已启动 (TRON={USDT_TRON_ADDRESS or '-'} BSC={USDT_BSC_ADDRESS or '-'})", flush=True)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"boosterd listening on http://{args.host}:{args.port}, db={DB_PATH}")
     server.serve_forever()

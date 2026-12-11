@@ -349,6 +349,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_html(self, code, html):
+        body = html.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def read_form(self):
         import urllib.parse
         length = int(self.headers.get("Content-Length") or 0)
@@ -422,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 import urllib.parse
                 qs = dict(urllib.parse.parse_qsl(urlparse(self.path).query))
                 if not ADMIN_TOKEN or qs.get("token") != ADMIN_TOKEN:
-                    return self.send_text(403, "token 不对")
+                    return self.send_html(403, "<h3>token 不对</h3>")
                 rows = conn.execute(
                     "SELECT id, username, expire_at, kick_at, uuid FROM users ORDER BY id DESC"
                 ).fetchall()
@@ -448,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
                         "<h3>会员管理</h3><table><tr><th>用户</th><th>剩余</th><th>状态</th><th>操作</th></tr>"
                         + "".join(items) + "</table>"
                         "<p style='color:#888;font-size:12px'>下线后该用户立即断开且节点被移除；恢复后原链接重新可用。</p>")
-                return self.send_text(200, html)
+                return self.send_html(200, html)
             if path == "/api/node/users":
                 if not ADMIN_TOKEN or self.headers.get("X-Admin") != ADMIN_TOKEN:
                     return self.send_json(403, {"error": "无权限"})

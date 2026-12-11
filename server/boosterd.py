@@ -70,6 +70,7 @@ def init_db():
                 salt TEXT NOT NULL,
                 pass_hash TEXT NOT NULL,
                 expire_at INTEGER NOT NULL DEFAULT 0,
+                kick_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS tokens (
@@ -110,6 +111,8 @@ def migrate():
         if "trade_no" not in cols:
             conn.execute("ALTER TABLE orders ADD COLUMN trade_no TEXT")
         ucols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "kick_at" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN kick_at INTEGER NOT NULL DEFAULT 0")
         if "uuid" not in ucols:
             conn.execute("ALTER TABLE users ADD COLUMN uuid TEXT")
             for r in conn.execute("SELECT id FROM users").fetchall():
@@ -128,13 +131,15 @@ def token_hash(token: str) -> str:
 
 def user_public(row) -> dict:
     now = int(time.time())
-    active = row["expire_at"] > now
+    kicked = bool(row["kick_at"]) if "kick_at" in row.keys() else False
+    active = row["expire_at"] > now and not kicked
     return {
         "id": row["id"],
         "username": row["username"],
         "expireAt": row["expire_at"],
         "active": active,
         "daysLeft": max(0, (row["expire_at"] - now + 86399) // 86400) if active else 0,
+        "kicked": kicked,
     }
 
 
@@ -389,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                 user = self.current_user(conn)
                 if not user:
                     return self.send_json(401, {"error": "未登录"})
+                if user["kick_at"]:
+                    return self.send_json(403, {"error": "已被管理员下线，请联系管理员"})
                 if user["expire_at"] <= int(time.time()):
                     return self.send_json(403, {"error": "会员已到期，请先开通"})
                 user_uuid = user["uuid"]
@@ -411,11 +418,42 @@ class Handler(BaseHTTPRequestHandler):
                     (user["id"],),
                 ).fetchall()
                 return self.send_json(200, {"orders": [dict(r) for r in rows]})
+            if path == "/admin":
+                import urllib.parse
+                qs = dict(urllib.parse.parse_qsl(urlparse(self.path).query))
+                if not ADMIN_TOKEN or qs.get("token") != ADMIN_TOKEN:
+                    return self.send_text(403, "token 不对")
+                rows = conn.execute(
+                    "SELECT id, username, expire_at, kick_at, uuid FROM users ORDER BY id DESC"
+                ).fetchall()
+                now2 = int(time.time())
+                items = []
+                for r in rows:
+                    days = max(0, (r["expire_at"] - now2 + 86399) // 86400)
+                    state = "已下线" if r["kick_at"] else ("有效" if r["expire_at"] > now2 else "已过期")
+                    action = "unkick" if r["kick_at"] else "kick"
+                    label = "恢复" if r["kick_at"] else "下线"
+                    items.append(
+                        f"<tr><td>{r['username']}</td><td>{days} 天</td><td>{state}</td>"
+                        f"<td><form method='post' action='/admin/action'>"
+                        f"<input type='hidden' name='token' value='{qs.get('token','')}'>"
+                        f"<input type='hidden' name='user' value='{r['username']}'>"
+                        f"<input type='hidden' name='do' value='{action}'>"
+                        f"<button>{label}</button></form></td></tr>"
+                    )
+                html = ("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                        "<style>body{background:#111;color:#eee;font-family:sans-serif;padding:16px}"
+                        "table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #333;font-size:14px}"
+                        "button{background:#ff7a18;color:#fff;border:0;padding:6px 12px;border-radius:8px}</style>"
+                        "<h3>会员管理</h3><table><tr><th>用户</th><th>剩余</th><th>状态</th><th>操作</th></tr>"
+                        + "".join(items) + "</table>"
+                        "<p style='color:#888;font-size:12px'>下线后该用户立即断开且节点被移除；恢复后原链接重新可用。</p>")
+                return self.send_text(200, html)
             if path == "/api/node/users":
                 if not ADMIN_TOKEN or self.headers.get("X-Admin") != ADMIN_TOKEN:
                     return self.send_json(403, {"error": "无权限"})
                 rows = conn.execute(
-                    "SELECT id, uuid, expire_at FROM users WHERE expire_at > ? AND uuid IS NOT NULL",
+                    "SELECT id, uuid, expire_at FROM users WHERE expire_at > ? AND kick_at = 0 AND uuid IS NOT NULL",
                     (int(time.time()),),
                 ).fetchall()
                 return self.send_json(200, {"users": [
@@ -441,6 +479,23 @@ class Handler(BaseHTTPRequestHandler):
                 data = {}
         now = int(time.time())
 
+        if path == "/admin/action":
+            form = self._form
+            if not ADMIN_TOKEN or form.get("token") != ADMIN_TOKEN:
+                return self.send_text(403, "token 不对")
+            target = form.get("user", "")
+            with _lock, db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE username = ?", (target,)).fetchone()
+                if row:
+                    if form.get("do") == "kick":
+                        conn.execute("UPDATE users SET kick_at = ? WHERE id = ?", (int(time.time()), row["id"]))
+                    else:
+                        conn.execute("UPDATE users SET kick_at = 0 WHERE id = ?", (row["id"],))
+            self.send_response(303)
+            self.send_header("Location", "/admin?token=" + form.get("token", ""))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path == "/api/register":
             username = (data.get("username") or "").strip()
             password = data.get("password") or ""
@@ -614,6 +669,39 @@ class Handler(BaseHTTPRequestHandler):
             if res.get("already"):
                 return self.send_json(409, {"error": "订单已确认过"})
             return self.send_json(200, {"ok": True, "order": order_id, "days": res["days"]})
+
+        if path == "/api/admin/kick":
+            if not ADMIN_TOKEN or data.get("admin") != ADMIN_TOKEN:
+                return self.send_json(403, {"error": "无权限"})
+            target = (data.get("user") or "").strip()
+            with _lock, db() as conn:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE username = ? OR CAST(id AS TEXT) = ?", (target, target)
+                ).fetchone()
+                if not row:
+                    return self.send_json(404, {"error": "用户不存在"})
+                conn.execute("UPDATE users SET kick_at = ? WHERE id = ?", (now, row["id"]))
+                if data.get("expire"):
+                    conn.execute("UPDATE users SET expire_at = 0 WHERE id = ?", (row["id"],))
+            # 立即尝试从 Xray 剔除（不依赖 cron 的 2 分钟）
+            try:
+                scan_pending_orders()
+            except Exception:
+                pass
+            return self.send_json(200, {"ok": True, "user": row["username"], "kicked": True})
+
+        if path == "/api/admin/unkick":
+            if not ADMIN_TOKEN or data.get("admin") != ADMIN_TOKEN:
+                return self.send_json(403, {"error": "无权限"})
+            target = (data.get("user") or "").strip()
+            with _lock, db() as conn:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE username = ? OR CAST(id AS TEXT) = ?", (target, target)
+                ).fetchone()
+                if not row:
+                    return self.send_json(404, {"error": "用户不存在"})
+                conn.execute("UPDATE users SET kick_at = 0 WHERE id = ?", (row["id"],))
+            return self.send_json(200, {"ok": True, "user": row["username"], "kicked": False})
 
         if path == "/api/admin/codes":
             if not ADMIN_TOKEN or data.get("admin") != ADMIN_TOKEN:

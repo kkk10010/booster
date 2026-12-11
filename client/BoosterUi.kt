@@ -130,6 +130,8 @@ fun BoosterRoot(
         if (wasActive && !active && token != null) {
             runCatching { LauncherManager.stopService(context) }
             onAction(MainAction.RemoveAllServers)
+            // 清掉导入标记：恢复会员后会重新拉一次节点
+            BoosterStore.markImported(context, "")
         }
         wasActive = active
     }
